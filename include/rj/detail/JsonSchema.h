@@ -2,6 +2,7 @@
 
 #include <rj/Annotations.h>
 #include <rj/MetaClass.h>
+#include <rj/detail/JsonValidation.h>
 
 namespace rj::detail {
     struct JsonFieldPolicy {
@@ -15,6 +16,10 @@ namespace rj::detail {
             }
             if (names.size() > 1) {
                 return {.error = "ReflectJson: multiple rename annotations are not allowed"};
+            }
+            if (const auto constraints = jsonConstraintsOf(field);
+                !constraints.error.empty()) {
+                return {.error = constraints.error};
             }
             if (ignored) {
                 return {.ignored = true};

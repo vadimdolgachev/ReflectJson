@@ -3,12 +3,18 @@
 #include <rj/MetaClass.h>
 #include <rj/detail/JsonSchema.h>
 #include <rj/detail/ContainerTraits.h>
+#include <rj/detail/JsonValidation.h>
 #include <rj/detail/JsonValue.h>
 
 #include <istream>
 #include <iterator>
 #include <limits>
+#include <locale>
+#include <optional>
+#include <regex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -19,6 +25,47 @@ namespace rj {
     };
 
     namespace detail {
+        inline std::wstring toWideString(std::string_view text) {
+            std::wstring result;
+            result.reserve(text.size());
+            std::size_t offset = 0;
+            char32_t codePoint = 0;
+            while (offset < text.size()) {
+                if (!decodeUtf8(text, offset, codePoint)) {
+                    throw std::runtime_error("JsonReader: invalid UTF-8");
+                }
+                if constexpr (sizeof(wchar_t) >= 4) {
+                    result.push_back(static_cast<wchar_t>(codePoint));
+                } else if (codePoint <= 0xFFFFU) {
+                    result.push_back(static_cast<wchar_t>(codePoint));
+                } else {
+                    const auto value = codePoint - 0x10000U;
+                    result.push_back(static_cast<wchar_t>(0xD800U + (value >> 10U)));
+                    result.push_back(static_cast<wchar_t>(0xDC00U + (value & 0x3FFU)));
+                }
+            }
+            return result;
+        }
+
+        class PatternMatcher final {
+        public:
+            explicit PatternMatcher(std::string_view pattern) {
+                try {
+                    regex.imbue(std::locale::classic());
+                    regex.assign(toWideString(pattern), std::regex_constants::ECMAScript);
+                } catch (const std::regex_error &) {
+                    throw std::domain_error("JsonReader: invalid pattern");
+                }
+            }
+
+            [[nodiscard]] bool matches(std::string_view text) const {
+                return std::regex_search(toWideString(text), regex);
+            }
+
+        private:
+            std::wregex regex;
+        };
+
         float checkedFloat(double number);
 
         template<typename T, typename Integer>
@@ -83,6 +130,117 @@ namespace rj {
                 }
             } else {
                 result = static_cast<T>(numberAsDouble(value));
+            }
+        }
+
+        inline std::string fieldConstraintMessage(std::string_view fieldName,
+                                                  std::string_view reason) {
+            return "Field '" + std::string(fieldName) + "' " + std::string(reason);
+        }
+
+        inline std::string valueConstraintMessage(std::string_view fieldName,
+                                                  const std::size_t depth,
+                                                  std::string_view reason) {
+            if (depth == 0) {
+                return fieldConstraintMessage(fieldName, reason);
+            }
+            return "Element of field '" + std::string(fieldName) + "' " + std::string(reason);
+        }
+
+        inline void validateValueConstraints(const JsonValue &json,
+                                             const JsonConstraints &constraints,
+                                             std::string_view fieldName,
+                                             const std::size_t depth,
+                                             const PatternMatcher *matcher) {
+            if (json.getKind() == JsonKind::Null) {
+                return;
+            }
+            if (depth == constraints.valueDepth) {
+                if (constraints.minimum || constraints.maximum) {
+                    switch (json.getKind()) {
+                        case JsonKind::Int64:
+                            if (constraints.minimum && compareNumber(json.asInt64(), *constraints.minimum) < 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is below minimum"));
+                            }
+                            if (constraints.maximum && compareNumber(json.asInt64(), *constraints.maximum) > 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is above maximum"));
+                            }
+                            break;
+                        case JsonKind::UInt64:
+                            if (constraints.minimum && compareNumber(json.asUInt64(), *constraints.minimum) < 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is below minimum"));
+                            }
+                            if (constraints.maximum && compareNumber(json.asUInt64(), *constraints.maximum) > 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is above maximum"));
+                            }
+                            break;
+                        case JsonKind::Double:
+                            if (constraints.minimum && compareNumber(json.asDouble(), *constraints.minimum) < 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is below minimum"));
+                            }
+                            if (constraints.maximum && compareNumber(json.asDouble(), *constraints.maximum) > 0) {
+                                throw JsonError(valueConstraintMessage(fieldName, depth, "is above maximum"));
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                }
+
+                if (constraints.minLength || constraints.maxLength) {
+                    if (json.getKind() == JsonKind::String) {
+                        const auto length = codePointCount(json.asString());
+                        if (constraints.minLength && length < *constraints.minLength) {
+                            throw JsonError(valueConstraintMessage(fieldName, depth, "is shorter than minLength"));
+                        }
+                        if (constraints.maxLength && length > *constraints.maxLength) {
+                            throw JsonError(valueConstraintMessage(fieldName, depth, "is longer than maxLength"));
+                        }
+                    }
+                }
+
+                if (constraints.pattern && matcher != nullptr && json.getKind() == JsonKind::String) {
+                    if (!matcher->matches(json.asString())) {
+                        throw JsonError(valueConstraintMessage(fieldName, depth, "does not match pattern"));
+                    }
+                }
+                return;
+            }
+            if (depth < constraints.valueDepth && json.getKind() == JsonKind::Array) {
+                for (const auto &element: json.asArray()) {
+                    validateValueConstraints(element, constraints, fieldName, depth + 1, matcher);
+                }
+            }
+        }
+
+        inline void validateConstraints(const JsonValue &json,
+                                        const JsonConstraints &constraints,
+                                        std::string_view fieldName) {
+            if (json.getKind() == JsonKind::Null) {
+                return;
+            }
+
+            std::optional<PatternMatcher> matcher;
+            if (constraints.pattern) {
+                matcher.emplace(*constraints.pattern);
+            }
+
+            if (constraints.minItems || constraints.maxItems) {
+                if (json.getKind() == JsonKind::Array) {
+                    const auto size = json.asArray().size();
+                    if (constraints.minItems && size < *constraints.minItems) {
+                        throw JsonError(fieldConstraintMessage(fieldName, "has fewer items than minItems"));
+                    }
+                    if (constraints.maxItems && size > *constraints.maxItems) {
+                        throw JsonError(fieldConstraintMessage(fieldName, "has more items than maxItems"));
+                    }
+                }
+            }
+
+            if (constraints.minimum || constraints.maximum
+                || constraints.minLength || constraints.maxLength
+                || constraints.pattern) {
+                validateValueConstraints(json, constraints, fieldName, 0, matcher ? &*matcher : nullptr);
             }
         }
 
@@ -151,6 +309,8 @@ namespace rj {
                         }
                     } else {
                         detail::validateJson<Field, MergePatchMode>(found->second->value);
+                        constexpr auto constraints = jsonConstraintsOf(field.reflection);
+                        detail::validateConstraints(found->second->value, constraints, property.name);
                         remaining.erase(found);
                     }
                 }

@@ -16,6 +16,7 @@ and types. Signatures omit template declarations; `T` denotes the converted type
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct Person {
     int id;
@@ -125,10 +126,10 @@ std::cout << person.id << ' ' << person.name; // 42 Bob
 `std::string rj::schema<T>(size_t indent = 2)`
 
 Returns a JSON Schema description without constructing `T`. It emits `type`,
-`properties`, `items`, `required`, and `enum` where applicable. Optional fields are
-nullable and omitted from `required`. `indent = 0` selects compact output.
-The reader additionally enforces numeric ranges, fixed array lengths, and unknown-key
-rejection; these constraints are not emitted by this function.
+`properties`, `items`, `required`, `enum`, and validation keywords where applicable.
+Optional fields are nullable and omitted from `required`. `indent = 0` selects compact
+output. The reader additionally enforces destination numeric ranges, fixed array
+lengths, and unknown-key rejection; these constraints are not emitted by this function.
 
 ```cpp
 const auto text = rj::schema<std::optional<State>>(0);
@@ -137,9 +138,85 @@ std::cout << text;
 ```
 
 Enum schemas use the JSON spelling of enumerator values, including `rj::rename`.
-For aliases sharing a value, serialization and schema entries use the first declared
-enumerator's JSON name. An empty enum has schema `{"not":{}}`;
+For aliases sharing a value, schemas list each distinct name once using the first
+declared enumerator's JSON name. An empty enum has schema `{"not":{}}`;
 an optional empty enum has schema `{"type":"null"}`.
+
+### Validation annotations
+
+Header: `<rj/Annotations.h>`. Validation annotations attach constraints to fields
+without changing the field's C++ type:
+
+```cpp
+struct User {
+    [[= rj::minimum{0}, = rj::maximum{150}]]
+    int age;
+
+    [[= rj::minLength{1}, = rj::maxLength{64}]]
+    std::string name;
+
+    [[= rj::minItems{1}, = rj::maxItems{10}]]
+    std::vector<int> scores;
+};
+
+std::cout << rj::schema<User>(0);
+// {"type":"object","properties":{"age":{"type":"integer","minimum":0,"maximum":150},
+//  "name":{"type":"string","minLength":1,"maxLength":64},
+//  "scores":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":10}},
+//  "required":["age","name","scores"]}
+```
+
+Supported annotations:
+
+- `rj::minimum{n}` and `rj::maximum{n}` — inclusive numeric bounds for arithmetic
+  values except `bool` and enums. On a container, they apply to each innermost numeric
+  element. Integer bounds retain their 64-bit value; floating-point bounds use the
+  JSON `double` range.
+- `rj::minLength{n}` and `rj::maxLength{n}` — string length bounds for `std::string`
+  and `std::string_view` schemas. On a container, they apply to each innermost string
+  element. Length is counted in Unicode code points, as in JSON Schema.
+  `std::string_view` remains unsupported as a reader target.
+- `rj::minItems{n}` and `rj::maxItems{n}` — size bounds for the outermost
+  `std::vector`, `std::array`, or C array.
+- `rj::pattern{"..."}` — ECMAScript regular expression for strings. On a container,
+  it applies to each innermost string element. Matching is unanchored, as in JSON
+  Schema; use `^...$` for a full match.
+
+For example:
+
+```cpp
+struct Batch {
+    [[= rj::minimum{0}, = rj::maxItems{10}]]
+    std::vector<int> values;
+};
+
+struct Account {
+    [[= rj::pattern{"^[a-z][a-z0-9_]{2,15}$"}]]
+    std::string username;
+};
+```
+
+`rj::pattern` uses the ECMAScript syntax of `std::wregex` with a compile-time
+validated subset. Supported constructs are literals, `.`, `^`, `$`, `|`, capturing
+and non-capturing groups, lookahead `(?=...)` / `(?!...)`, character classes and
+ranges, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` with optional lazy `?`, escapes
+`\d \D \s \S \w \W \b \B \n \r \t \v \f \0 \xHH \uHHHH \cX`, and backreferences
+`\1`–`\9`. Named groups, lookbehind, Unicode property escapes (`\p{...}`),
+conditionals, and other extensions are rejected at compile time.
+
+Constraints on `std::optional` values apply only to an engaged value; JSON `null`
+remains valid, including optional array elements. The reader enforces constraints in
+`fromJson`, the updating `fromJson` overload, and `mergePatch`, and reports violations
+as `rj::JsonError` with the field name. Schema generation emits the matching
+`minimum`, `maximum`, `minLength`, `maxLength`, `pattern`, `minItems`, and `maxItems`
+keywords inside `items` or on the container as appropriate.
+
+`rj::toJson` does **not** validate constraints; it can serialize an out-of-range value.
+Scalar and string constraints follow the innermost value through optional and array
+layers; size constraints always apply to the outermost array. Nested container size
+constraints are not expressible with this annotation set. Invalid placement, duplicate
+constraints, `minimum > maximum`, negative lengths or sizes, and combining
+`rj::ignore` with a validation annotation are compile-time errors.
 
 ## Reflection and enum API
 

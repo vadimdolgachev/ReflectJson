@@ -81,6 +81,13 @@ foreach(mode IN ITEMS strict gnu)
         set_target_properties(ReflectJson_annotations_${mode} PROPERTIES CXX_EXTENSIONS ON)
     endif()
     add_test(NAME ReflectJson.annotations_${mode} COMMAND ReflectJson_annotations_${mode})
+    add_executable(ReflectJson_validation_${mode} validation.cpp)
+    target_link_libraries(ReflectJson_validation_${mode} PRIVATE ReflectJson::ReflectJson)
+    ReflectJson_configure_executable(ReflectJson_validation_${mode})
+    if(mode STREQUAL "gnu")
+        set_target_properties(ReflectJson_validation_${mode} PROPERTIES CXX_EXTENSIONS ON)
+    endif()
+    add_test(NAME ReflectJson.validation_${mode} COMMAND ReflectJson_validation_${mode})
 endforeach()
 add_test(NAME ReflectJson.json_documents COMMAND "${CMAKE_COMMAND}"
     "-DPROGRAM=$<TARGET_FILE:ReflectJson_tests_strict>"
@@ -189,6 +196,68 @@ foreach(case IN ITEMS combo combo_reverse combo_private repeated_rename repeated
         -P "${CMAKE_CURRENT_SOURCE_DIR}/check_compile_failure.cmake")
     set_tests_properties(ReflectJson.reject_annotation_${case} PROPERTIES RUN_SERIAL TRUE)
 endforeach()
+foreach(case IN ITEMS minimum_string maximum_string min_length_int max_length_int
+        min_items_int max_items_int minimum_maximum_order min_length_max_length_order
+        min_items_max_items_order ignore_minimum duplicate_minimum negative_min_length
+        negative_min_items bool_minimum enum_maximum min_items_string min_length_vector
+        minimum_string_element max_length_int_element minimum_bool_element
+        min_length_nested_int minimum_class_element pattern_int pattern_vector_int
+        pattern_duplicate pattern_ignore pattern_unclosed_class pattern_unclosed_group
+        pattern_bad_quantifier pattern_bad_brace pattern_bad_escape pattern_bad_hex
+        pattern_bad_range pattern_named_group pattern_unicode_prop pattern_bad_backref)
+    add_executable(ReflectJson_fail_validation_${case} EXCLUDE_FROM_ALL "compile_fail/validation.cpp")
+    target_compile_definitions(ReflectJson_fail_validation_${case} PRIVATE "ReflectJson_CASE_${case}")
+    target_link_libraries(ReflectJson_fail_validation_${case} PRIVATE ReflectJson::ReflectJson)
+    ReflectJson_configure_executable(ReflectJson_fail_validation_${case})
+    if(case STREQUAL "minimum_string" OR case STREQUAL "bool_minimum"
+            OR case STREQUAL "minimum_string_element" OR case STREQUAL "minimum_bool_element"
+            OR case STREQUAL "minimum_class_element")
+        set(marker "ReflectJson: minimum requires a numeric field")
+    elseif(case STREQUAL "maximum_string" OR case STREQUAL "enum_maximum")
+        set(marker "ReflectJson: maximum requires a numeric field")
+    elseif(case STREQUAL "min_length_int" OR case STREQUAL "min_length_vector"
+            OR case STREQUAL "min_length_nested_int")
+        set(marker "ReflectJson: minLength requires a string field")
+    elseif(case STREQUAL "max_length_int" OR case STREQUAL "max_length_int_element")
+        set(marker "ReflectJson: maxLength requires a string field")
+    elseif(case STREQUAL "min_items_int" OR case STREQUAL "min_items_string")
+        set(marker "ReflectJson: minItems requires an array field")
+    elseif(case STREQUAL "max_items_int")
+        set(marker "ReflectJson: maxItems requires an array field")
+    elseif(case STREQUAL "minimum_maximum_order")
+        set(marker "ReflectJson: minimum must not exceed maximum")
+    elseif(case STREQUAL "min_length_max_length_order")
+        set(marker "ReflectJson: minLength must not exceed maxLength")
+    elseif(case STREQUAL "min_items_max_items_order")
+        set(marker "ReflectJson: minItems must not exceed maxItems")
+    elseif(case STREQUAL "ignore_minimum" OR case STREQUAL "pattern_ignore")
+        set(marker "ReflectJson: ignore and validation annotations cannot be combined")
+    elseif(case STREQUAL "duplicate_minimum")
+        set(marker "ReflectJson: multiple minimum annotations are not allowed")
+    elseif(case STREQUAL "negative_min_length")
+        set(marker "ReflectJson: minLength must not be negative")
+    elseif(case STREQUAL "negative_min_items")
+        set(marker "ReflectJson: minItems must not be negative")
+    elseif(case STREQUAL "pattern_int" OR case STREQUAL "pattern_vector_int")
+        set(marker "ReflectJson: pattern requires a string field")
+    elseif(case STREQUAL "pattern_duplicate")
+        set(marker "ReflectJson: multiple pattern annotations are not allowed")
+    elseif(case STREQUAL "pattern_unclosed_class" OR case STREQUAL "pattern_unclosed_group"
+            OR case STREQUAL "pattern_bad_quantifier" OR case STREQUAL "pattern_bad_brace"
+            OR case STREQUAL "pattern_bad_escape" OR case STREQUAL "pattern_bad_hex"
+            OR case STREQUAL "pattern_bad_range" OR case STREQUAL "pattern_named_group"
+            OR case STREQUAL "pattern_unicode_prop" OR case STREQUAL "pattern_bad_backref")
+        set(marker "ReflectJson: invalid pattern")
+    else()
+        set(marker "ReflectJson: validation annotation rejected")
+    endif()
+    add_test(NAME ReflectJson.reject_validation_${case} COMMAND "${CMAKE_COMMAND}"
+        "-DBUILD_DIR=${PROJECT_BINARY_DIR}" "-DTARGET=ReflectJson_fail_validation_${case}"
+        "-DCONFIG=$<CONFIG>" "-DMARKER=${marker}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_compile_failure.cmake")
+    set_tests_properties(ReflectJson.reject_validation_${case} PROPERTIES RUN_SERIAL TRUE)
+endforeach()
+
 foreach(mode IN ITEMS subdirectory installed)
     add_test(NAME ReflectJson.consumer_${mode} COMMAND "${CMAKE_COMMAND}"
         "-DMODE=${mode}" "-DSOURCE_DIR=${ReflectJson_SOURCE_DIR}"

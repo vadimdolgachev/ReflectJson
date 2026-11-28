@@ -28,7 +28,7 @@ struct Value : private Base {};
 
 int main() {
 #if defined(ReflectJson_CASE_raw_private)
-    (void) meta::MetaClass<Value>::count;
+    (void) meta::MetaClass<Value>::fieldCount;
 #else
     (void) rj::toJson(Value{});
 #endif

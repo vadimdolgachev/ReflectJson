@@ -1,7 +1,9 @@
 #pragma once
 
 #include <rj/JsonWriter.h>
+#include <rj/detail/JsonValidation.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <sstream>
 #include <string>
@@ -11,7 +13,7 @@
 
 namespace rj {
     namespace detail {
-        inline void writeSchemaType(JsonWriter &writer, const std::string_view type, const bool nullable) {
+        inline void writeSchemaType(JsonWriter &writer, std::string_view type, const bool nullable) {
             if (!nullable || type == "null") {
                 writer.write("type", type);
                 return;
@@ -22,31 +24,89 @@ namespace rj {
             writer.endArray();
         }
 
+        inline void writeNumberBound(JsonWriter &writer,
+                                     std::string_view name,
+                                     const NumberLiteral &bound) {
+            switch (bound.kind) {
+                case NumberLiteral::Kind::Int64:
+                    writer.write(name, bound.signedValue);
+                    break;
+                case NumberLiteral::Kind::UInt64:
+                    writer.write(name, bound.unsignedValue);
+                    break;
+                case NumberLiteral::Kind::Double:
+                    writer.write(name, bound.doubleValue);
+                    break;
+            }
+        }
+
+        inline void writeValueConstraints(JsonWriter &writer, const JsonConstraints &constraints) {
+            if (constraints.minimum) {
+                writeNumberBound(writer, "minimum", *constraints.minimum);
+            }
+            if (constraints.maximum) {
+                writeNumberBound(writer, "maximum", *constraints.maximum);
+            }
+            if (constraints.minLength) {
+                writer.write("minLength", *constraints.minLength);
+            }
+            if (constraints.maxLength) {
+                writer.write("maxLength", *constraints.maxLength);
+            }
+            if (constraints.pattern) {
+                writer.write("pattern", *constraints.pattern);
+            }
+        }
+
+        inline void writeContainerConstraints(JsonWriter &writer, const JsonConstraints &constraints) {
+            if (constraints.minItems) {
+                writer.write("minItems", *constraints.minItems);
+            }
+            if (constraints.maxItems) {
+                writer.write("maxItems", *constraints.maxItems);
+            }
+        }
+
         template<typename T>
-        void writeSchemaBody(JsonWriter &writer, const bool nullable = false) {
+        void writeSchemaBody(JsonWriter &writer,
+                             const bool nullable = false,
+                             const JsonConstraints *constraints = nullptr,
+                             const std::size_t depth = 0) {
             using Value = std::remove_cvref_t<T>;
             if constexpr (is_json_optional<Value>) {
-                writeSchemaBody<typename Value::value_type>(writer, true);
+                writeSchemaBody<typename Value::value_type>(writer, true, constraints, depth);
             } else if constexpr (std::is_same_v<Value, std::nullptr_t>) {
                 writeSchemaType(writer, "null", nullable);
             } else if constexpr (std::is_same_v<Value, bool>) {
                 writeSchemaType(writer, "boolean", nullable);
             } else if constexpr (std::is_integral_v<Value>) {
                 writeSchemaType(writer, "integer", nullable);
+                if (constraints != nullptr && constraints->valueDepth == depth) {
+                    writeValueConstraints(writer, *constraints);
+                }
             } else if constexpr (std::is_floating_point_v<Value>) {
                 writeSchemaType(writer, "number", nullable);
+                if (constraints != nullptr && constraints->valueDepth == depth) {
+                    writeValueConstraints(writer, *constraints);
+                }
             } else if constexpr (std::is_same_v<Value, std::string>
                                  || std::is_same_v<Value, std::string_view>) {
                 writeSchemaType(writer, "string", nullable);
+                if (constraints != nullptr && constraints->valueDepth == depth) {
+                    writeValueConstraints(writer, *constraints);
+                }
             } else if constexpr (is_json_array<Value>) {
                 writeSchemaType(writer, "array", nullable);
                 writer.beginObject("items");
                 if constexpr (std::is_array_v<Value>) {
-                    writeSchemaBody<std::remove_extent_t<Value> >(writer);
+                    writeSchemaBody<std::remove_extent_t<Value> >(writer, false, constraints, depth + 1);
                 } else {
-                    writeSchemaBody<typename Value::value_type>(writer);
+                    writeSchemaBody<typename Value::value_type>(writer, false, constraints, depth + 1);
                 }
                 writer.endObject();
+                if (depth == 0 && constraints != nullptr) {
+                    writeContainerConstraints(writer, *constraints);
+                }
             } else if constexpr (std::is_class_v<Value>) {
                 using Meta = JsonMetaClass<Value>;
                 writeSchemaType(writer, "object", nullable);
@@ -55,7 +115,8 @@ namespace rj {
                 template for (constexpr auto field: Meta::fields) {
                     using Field = [:std::meta::type_of(field.reflection):];
                     writer.beginObject(Meta::properties[index++].name);
-                    writeSchemaBody<Field>(writer);
+                    constexpr auto fieldConstraints = jsonConstraintsOf(field.reflection);
+                    writeSchemaBody<Field>(writer, false, &fieldConstraints, 0);
                     writer.endObject();
                 }
                 writer.endObject();
@@ -82,8 +143,13 @@ namespace rj {
                 } else {
                     writeSchemaType(writer, "string", nullable);
                     writer.beginArray("enum");
+                    std::vector<std::string_view> names;
                     template for (constexpr auto entity: Meta::enumerators) {
-                        writer.write(Meta::toString([:entity:]));
+                        const auto name = Meta::toString([:entity:]);
+                        if (std::find(names.begin(), names.end(), *name) == names.end()) {
+                            names.push_back(*name);
+                            writer.write(*name);
+                        }
                     }
                     if (nullable) {
                         writer.write(nullptr);

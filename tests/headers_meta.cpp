@@ -14,6 +14,6 @@ static_assert(HeaderMetaEnum::fromString("Alias") == HeaderEnum::First);
 static_assert(!HeaderMetaEnum::fromString("Missing"));
 static_assert(HeaderMetaEnum::toString(HeaderEnum::Alias) == "First");
 static_assert(!HeaderMetaEnum::toString(static_cast<HeaderEnum>(33)));
-static_assert(meta::MetaEnum<HeaderEmptyEnum>::properties.empty());
+static_assert(meta::MetaEnum<HeaderEmptyEnum>::enumerators.empty());
 static_assert(!meta::MetaEnum<HeaderEmptyEnum>::fromString(""));
 static_assert(!meta::MetaEnum<HeaderEmptyEnum>::toString(HeaderEmptyEnum{}));
