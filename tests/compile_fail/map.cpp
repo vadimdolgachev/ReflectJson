@@ -1,6 +1,7 @@
 #include <rj/JsonWriter.h>
-#include <map>
-#include <variant>
-#include <utility>
 
-int main() { rj::toJson(std::map<std::string, int>{}); }
+#include <map>
+
+int main() {
+    rj::toJson(std::map<double, int>{});
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <rj/JsonAdapter.h>
 #include <rj/JsonWriter.h>
 #include <rj/detail/JsonValidation.h>
 
@@ -9,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace rj {
@@ -67,13 +69,32 @@ namespace rj {
             }
         }
 
+        template<typename Variant, std::size_t Index = 0>
+        void writeVariantAlternatives(JsonWriter &writer);
+
         template<typename T>
         void writeSchemaBody(JsonWriter &writer,
                              const bool nullable = false,
                              const JsonConstraints *constraints = nullptr,
                              const std::size_t depth = 0) {
             using Value = std::remove_cvref_t<T>;
-            if constexpr (is_json_optional<Value>) {
+            if constexpr (detail::is_json_adapted<Value>) {
+                writeSchemaBody<JsonWireType<Value> >(writer, nullable, constraints, depth);
+            } else if constexpr (std::is_same_v<Value, std::monostate>) {
+                writeSchemaType(writer, "null", nullable);
+            } else if constexpr (is_json_variant<Value>) {
+                writeSchemaType(writer, "object", nullable);
+                writer.beginArray("oneOf");
+                writeVariantAlternatives<Value>(writer);
+                writer.endArray();
+            } else if constexpr (is_json_map<Value> || is_json_unordered_map<Value>) {
+                using Key = Value::key_type;
+                static_assert(detail::is_json_map_key<Key>, "JsonSchema: unsupported map key type");
+                writeSchemaType(writer, "object", nullable);
+                writer.beginObject("additionalProperties");
+                writeSchemaBody<typename Value::mapped_type>(writer);
+                writer.endObject();
+            } else if constexpr (is_json_optional<Value>) {
                 writeSchemaBody<typename Value::value_type>(writer, true, constraints, depth);
             } else if constexpr (std::is_same_v<Value, std::nullptr_t>) {
                 writeSchemaType(writer, "null", nullable);
@@ -115,7 +136,8 @@ namespace rj {
                 template for (constexpr auto field: Meta::fields) {
                     using Field = [:std::meta::type_of(field.reflection):];
                     writer.beginObject(Meta::properties[index++].name);
-                    constexpr auto fieldConstraints = jsonConstraintsOf(field.reflection);
+                    constexpr auto fieldConstraints = jsonConstraintsOf<Field>(field.reflection);
+                    static_assert(fieldConstraints.error.empty(), fieldConstraints.error);
                     writeSchemaBody<Field>(writer, false, &fieldConstraints, 0);
                     writer.endObject();
                 }
@@ -161,115 +183,44 @@ namespace rj {
             }
         }
 
-        inline bool isMultilineSchemaObject(const std::string_view text, const size_t open) {
-            bool inString = false;
-            bool escaped = false;
-            for (size_t i = open + 1; i < text.size(); ++i) {
-                const char ch = text[i];
-                if (inString) {
-                    if (escaped) {
-                        escaped = false;
-                    } else if (ch == '\\') {
-                        escaped = true;
-                    } else if (ch == '"') {
-                        inString = false;
-                    }
-                } else if (ch == '"') {
-                    inString = true;
-                } else if (ch == '{') {
-                    return true;
-                } else if (ch == '}') {
-                    return false;
-                }
+        template<typename Variant, std::size_t Index>
+        void writeVariantAlternatives(JsonWriter &writer) {
+            if constexpr (Index < std::variant_size_v<Variant>) {
+                using Alternative = std::variant_alternative_t<Index, Variant>;
+                writer.beginObject();
+                writer.write("type", std::string_view("object"));
+                writer.beginObject("properties");
+                writer.beginObject("index");
+                writer.write("const", Index);
+                writer.endObject();
+                writer.beginObject("value");
+                writeSchemaBody<Alternative>(writer);
+                writer.endObject();
+                writer.endObject();
+                writer.beginArray("required");
+                writer.write(std::string_view("index"));
+                writer.write(std::string_view("value"));
+                writer.endArray();
+                writer.endObject();
+                writeVariantAlternatives<Variant, Index + 1>(writer);
             }
-            return false;
         }
+    }
 
-        inline void appendSchemaIndent(std::string &output, const size_t depth, const size_t indent) {
-            output += '\n';
-            output.append(depth * indent, ' ');
-        }
-
-        inline std::string formatSchema(const std::string_view text, const size_t indent) {
-            std::string output;
-            output.reserve(text.size() * 2);
-            std::vector<bool> multiline;
-            bool inString = false;
-            bool escaped = false;
-            for (size_t i = 0; i < text.size(); ++i) {
-                const char ch = text[i];
-                if (inString) {
-                    output += ch;
-                    if (escaped) {
-                        escaped = false;
-                    } else if (ch == '\\') {
-                        escaped = true;
-                    } else if (ch == '"') {
-                        inString = false;
-                    }
-                    continue;
-                }
-                if (ch == '"') {
-                    inString = true;
-                    output += ch;
-                    continue;
-                }
-                switch (ch) {
-                    case '{': {
-                        const bool expanded = isMultilineSchemaObject(text, i);
-                        multiline.push_back(expanded);
-                        output += ch;
-                        if (expanded && text[i + 1] != '}') {
-                            appendSchemaIndent(output, multiline.size(), indent);
-                        }
-                        break;
-                    }
-                    case '[':
-                        multiline.push_back(false);
-                        output += ch;
-                        break;
-                    case '}': {
-                        const bool expanded = multiline.back();
-                        multiline.pop_back();
-                        if (expanded) {
-                            appendSchemaIndent(output, multiline.size(), indent);
-                        }
-                        output += ch;
-                        break;
-                    }
-                    case ']':
-                        multiline.pop_back();
-                        output += ch;
-                        break;
-                    case ',':
-                        if (multiline.back()) {
-                            output += ch;
-                            appendSchemaIndent(output, multiline.size(), indent);
-                        } else {
-                            output += ", ";
-                        }
-                        break;
-                    case ':':
-                        output += ": ";
-                        break;
-                    default:
-                        output += ch;
-                        break;
-                }
-            }
-            return output;
-        }
+    template<typename T>
+    void schema(std::ostream &output, const size_t indent = 2) {
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        JsonWriter writer(output, indent);
+        writer.beginObject();
+        detail::writeSchemaBody<T>(writer);
+        writer.endObject();
     }
 
     template<typename T>
     std::string schema(const size_t indent = 2) {
         std::ostringstream output;
         output.exceptions(std::ios::badbit | std::ios::failbit);
-        JsonWriter writer(output, 0);
-        writer.beginObject();
-        detail::writeSchemaBody<T>(writer);
-        writer.endObject();
-        const auto compact = output.str();
-        return indent == 0 ? compact : detail::formatSchema(compact, indent);
+        schema<T>(output, indent);
+        return output.str();
     }
 }

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <rj/JsonAdapter.h>
 #include <rj/MetaClass.h>
+#include <rj/detail/JsonMap.h>
 #include <rj/detail/JsonSchema.h>
 #include <rj/detail/ContainerTraits.h>
 #include <rj/detail/JsonValidation.h>
@@ -17,6 +19,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace rj {
     class JsonError final : public std::runtime_error {
@@ -28,7 +32,7 @@ namespace rj {
         inline std::wstring toWideString(std::string_view text) {
             std::wstring result;
             result.reserve(text.size());
-            std::size_t offset = 0;
+            size_t offset = 0;
             char32_t codePoint = 0;
             while (offset < text.size()) {
                 if (!decodeUtf8(text, offset, codePoint)) {
@@ -65,6 +69,90 @@ namespace rj {
         private:
             std::wregex regex;
         };
+
+        template<typename T, bool MergePatchMode = false>
+        void validateJson(const JsonValue &json);
+
+        template<typename T, typename Json>
+        void populateValue(Json &&json, T &value);
+
+        struct VariantMemberView final {
+            size_t index = 0;
+            const JsonMember *value = nullptr;
+        };
+
+        template<typename Variant>
+        VariantMemberView readVariantMember(const JsonValue &json) {
+            if (json.getKind() != JsonKind::Object) {
+                throw JsonError("Expected object");
+            }
+
+            const JsonMember *indexMember = nullptr;
+            const JsonMember *valueMember = nullptr;
+            for (const auto &member: json.asMembers()) {
+                if (member.name == "index") {
+                    indexMember = &member;
+                } else if (member.name == "value") {
+                    valueMember = &member;
+                } else {
+                    throw JsonError("Unknown field: " + member.name);
+                }
+            }
+            if (indexMember == nullptr) {
+                throw JsonError("Missing required field: index");
+            }
+            if (valueMember == nullptr) {
+                throw JsonError("Missing required field: value");
+            }
+
+            size_t index = 0;
+            switch (indexMember->value.getKind()) {
+                case JsonKind::Int64:
+                    if (indexMember->value.asInt64() < 0) {
+                        throw JsonError("Variant index out of range");
+                    }
+                    index = static_cast<std::uint64_t>(indexMember->value.asInt64());
+                    break;
+                case JsonKind::UInt64:
+                    index = indexMember->value.asUInt64();
+                    break;
+                default:
+                    throw JsonError("Expected integer variant index");
+            }
+            if (index >= std::variant_size_v<Variant>) {
+                throw JsonError("Variant index out of range");
+            }
+            return {.index = index, .value = valueMember};
+        }
+
+        template<typename Variant, size_t Index = 0>
+        void validateVariantAlternative(const JsonValue &json, const size_t index) {
+            if constexpr (Index < std::variant_size_v<Variant>) {
+                if (index == Index) {
+                    validateJson<std::variant_alternative_t<Index, Variant> >(json);
+                } else {
+                    validateVariantAlternative<Variant, Index + 1>(json, index);
+                }
+            } else {
+                throw JsonError("Variant index out of range");
+            }
+        }
+
+        template<typename Variant, size_t Index = 0>
+        void populateVariantAlternative(const JsonValue &json, Variant &value, const size_t index) {
+            if constexpr (Index < std::variant_size_v<Variant>) {
+                if (index == Index) {
+                    using Alternative = std::variant_alternative_t<Index, Variant>;
+                    Alternative alternative{};
+                    populateValue(json, alternative);
+                    value.template emplace<Index>(std::move(alternative));
+                } else {
+                    populateVariantAlternative<Variant, Index + 1>(json, value, index);
+                }
+            } else {
+                throw JsonError("Variant index out of range");
+            }
+        }
 
         float checkedFloat(double number);
 
@@ -139,7 +227,7 @@ namespace rj {
         }
 
         inline std::string valueConstraintMessage(std::string_view fieldName,
-                                                  const std::size_t depth,
+                                                  const size_t depth,
                                                   std::string_view reason) {
             if (depth == 0) {
                 return fieldConstraintMessage(fieldName, reason);
@@ -150,7 +238,7 @@ namespace rj {
         inline void validateValueConstraints(const JsonValue &json,
                                              const JsonConstraints &constraints,
                                              std::string_view fieldName,
-                                             const std::size_t depth,
+                                             const size_t depth,
                                              const PatternMatcher *matcher) {
             if (json.getKind() == JsonKind::Null) {
                 return;
@@ -244,11 +332,41 @@ namespace rj {
             }
         }
 
-        template<typename T, bool MergePatchMode = false>
+        template<typename T, bool MergePatchMode>
         void validateJson(const JsonValue &json) {
             using Value = std::remove_cv_t<T>;
             static_assert(!std::is_const_v<T>, "JsonReader does not support const targets");
-            if constexpr (std::is_same_v<Value, std::nullptr_t>) {
+            if constexpr (detail::is_json_adapted<Value>) {
+                validateJson<typename JsonAdapter<Value>::Value>(json);
+            } else if constexpr (std::is_same_v<Value, std::monostate>) {
+                if (json.getKind() != JsonKind::Null) {
+                    throw JsonError("Expected null");
+                }
+            } else if constexpr (is_json_variant<Value>) {
+                const auto member = readVariantMember<Value>(json);
+                validateVariantAlternative<Value>(member.value->value, member.index);
+            } else if constexpr (is_json_map<Value> || is_json_unordered_map<Value>) {
+                using Key = Value::key_type;
+                using Mapped = Value::mapped_type;
+                static_assert(detail::is_json_map_key<Key>, "JsonReader: unsupported map key type");
+                if (json.getKind() != JsonKind::Object) {
+                    throw JsonError("Expected object");
+                }
+                std::vector<Key> keys;
+                for (const auto &[name, value]: json.asMembers()) {
+                    auto key = mapKeyFromString<Key>(name);
+                    if (!key) {
+                        throw JsonError("Unknown map key: " + name);
+                    }
+                    for (const auto &existing: keys) {
+                        if (existing == *key) {
+                            throw JsonError("Duplicate map key: " + name);
+                        }
+                    }
+                    keys.push_back(std::move(*key));
+                    validateJson<Mapped>(value);
+                }
+            } else if constexpr (std::is_same_v<Value, std::nullptr_t>) {
                 if (json.getKind() != JsonKind::Null) {
                     throw JsonError("Expected null");
                 }
@@ -309,7 +427,8 @@ namespace rj {
                         }
                     } else {
                         detail::validateJson<Field, MergePatchMode>(found->second->value);
-                        constexpr auto constraints = jsonConstraintsOf(field.reflection);
+                        constexpr auto constraints = jsonConstraintsOf<Field>(field.reflection);
+                        static_assert(constraints.error.empty(), constraints.error);
                         detail::validateConstraints(found->second->value, constraints, property.name);
                         remaining.erase(found);
                     }
@@ -338,7 +457,41 @@ namespace rj {
         void populateValue(Json &&json, T &value) {
             using Value = std::remove_cvref_t<T>;
             static_assert(!std::is_const_v<T>, "JsonReader does not support const targets");
-            if constexpr (std::is_same_v<Value, std::nullptr_t>) {
+            if constexpr (detail::is_json_adapted<Value>) {
+                using Wire = JsonAdapter<Value>::Value;
+                Wire wire{};
+                populateValue(std::forward<Json>(json), wire);
+                if constexpr (requires { JsonAdapter<Value>::validate(wire); }) {
+                    JsonAdapter<Value>::validate(wire);
+                }
+                if constexpr (requires { JsonAdapter<Value>::fromJson(wire, value); }) {
+                    JsonAdapter<Value>::fromJson(wire, value);
+                } else {
+                    value = JsonAdapter<Value>::fromJson(wire);
+                }
+            } else if constexpr (std::is_same_v<Value, std::monostate>) {
+                value = std::monostate{};
+            } else if constexpr (is_json_variant<Value>) {
+                const auto member = readVariantMember<Value>(json);
+                populateVariantAlternative<Value>(member.value->value, value, member.index);
+            } else if constexpr (is_json_map<Value> || is_json_unordered_map<Value>) {
+                using Key = Value::key_type;
+                using Mapped = Value::mapped_type;
+                static_assert(detail::is_json_map_key<Key>, "JsonReader: unsupported map key type");
+                value.clear();
+                if constexpr (is_json_unordered_map<Value>) {
+                    value.reserve(json.asMembers().size());
+                }
+                for (const auto &member: json.asMembers()) {
+                    auto key = mapKeyFromString<Key>(member.name);
+                    if (!key) {
+                        throw JsonError("Unknown map key: " + member.name);
+                    }
+                    Mapped mapped{};
+                    detail::populateValue(member.value, mapped);
+                    value.emplace(std::move(*key), std::move(mapped));
+                }
+            } else if constexpr (std::is_same_v<Value, std::nullptr_t>) {
                 value = nullptr;
             } else if constexpr (std::is_same_v<Value, bool>) {
                 value = json.asBool();

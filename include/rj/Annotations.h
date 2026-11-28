@@ -121,28 +121,60 @@ namespace rj {
     struct minLength final {
         size_t value;
 
-        explicit consteval minLength(const std::int64_t number) : value(number) {
+        template<typename T>
+            requires std::is_integral_v<T>
+        explicit consteval minLength(const T number)
+            : value(static_cast<size_t>(number)) {
+            if constexpr (std::is_signed_v<T>) {
+                if (number < 0) {
+                    throw "ReflectJson: minLength must not be negative";
+                }
+            }
         }
     };
 
     struct maxLength final {
         size_t value;
 
-        explicit consteval maxLength(const std::int64_t number) : value(number) {
+        template<typename T>
+            requires std::is_integral_v<T>
+        explicit consteval maxLength(const T number)
+            : value(static_cast<size_t>(number)) {
+            if constexpr (std::is_signed_v<T>) {
+                if (number < 0) {
+                    throw "ReflectJson: maxLength must not be negative";
+                }
+            }
         }
     };
 
     struct minItems final {
         size_t value;
 
-        explicit consteval minItems(const size_t number) : value(number) {
+        template<typename T>
+            requires std::is_integral_v<T>
+        explicit consteval minItems(const T number)
+            : value(static_cast<size_t>(number)) {
+            if constexpr (std::is_signed_v<T>) {
+                if (number < 0) {
+                    throw "ReflectJson: minItems must not be negative";
+                }
+            }
         }
     };
 
     struct maxItems final {
         size_t value;
 
-        explicit consteval maxItems(const size_t number) : value(number) {
+        template<typename T>
+            requires std::is_integral_v<T>
+        explicit consteval maxItems(const T number)
+            : value(static_cast<size_t>(number)) {
+            if constexpr (std::is_signed_v<T>) {
+                if (number < 0) {
+                    throw "ReflectJson: maxItems must not be negative";
+                }
+            }
         }
     };
 }

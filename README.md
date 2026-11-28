@@ -126,10 +126,11 @@ std::cout << person.id << ' ' << person.name; // 42 Bob
 `std::string rj::schema<T>(size_t indent = 2)`
 
 Returns a JSON Schema description without constructing `T`. It emits `type`,
-`properties`, `items`, `required`, `enum`, and validation keywords where applicable.
-Optional fields are nullable and omitted from `required`. `indent = 0` selects compact
-output. The reader additionally enforces destination numeric ranges, fixed array
-lengths, and unknown-key rejection; these constraints are not emitted by this function.
+`properties`, `items`, `required`, `enum`, `additionalProperties`, `oneOf`, `const`,
+and validation keywords where applicable. Optional fields are nullable and omitted
+from `required`. `indent = 0` selects compact output. The reader additionally enforces
+destination numeric ranges, fixed array lengths, and unknown-key rejection; these
+constraints are not emitted by this function.
 
 ```cpp
 const auto text = rj::schema<std::optional<State>>(0);
@@ -217,6 +218,68 @@ layers; size constraints always apply to the outermost array. Nested container s
 constraints are not expressible with this annotation set. Invalid placement, duplicate
 constraints, `minimum > maximum`, negative lengths or sizes, and combining
 `rj::ignore` with a validation annotation are compile-time errors.
+
+### Custom type adapters
+
+Header: `<rj/JsonAdapter.h>`. Specialize `rj::JsonAdapter<T>` to map a type to a
+supported JSON wire type:
+
+```cpp
+struct UserId {
+    int value;
+};
+
+template<>
+struct rj::JsonAdapter<UserId> {
+    static constexpr bool enabled = true;
+    using Value = int;
+
+    static Value toJson(const UserId &id) {
+        return id.value;
+    }
+
+    static UserId fromJson(const Value &value) {
+        return {value};
+    }
+};
+```
+
+`Value` can be any supported type: a scalar, string, reflected class, map, variant,
+or another adapted type. Typical mappings are dates/UUIDs/paths to `std::string`,
+strong types to their underlying scalar, and third-party classes to a DTO or map.
+
+Validation annotations apply to the wire type, so `[[= rj::minimum{0}]] UserId`
+uses the integer range. An optional `static void validate(const Value&)` hook can
+reject semantically invalid wire values; it runs during population, after wire-type
+validation. An adapter may define `fromJson(const Value&, T&)` instead of returning a
+new `T`. Adapter cycles are not supported. Conversion uses explicit
+`rj::JsonAdapter` specialization only; there are no ADL hooks.
+
+### Maps
+
+`std::map` and `std::unordered_map` serialize as a JSON object:
+
+```cpp
+std::map<std::string, int> values;
+```
+
+Keys may be `std::string` or enums. Enum keys use their JSON names, including
+`rj::rename`. A map schema uses `additionalProperties` for the value type.
+`unordered_map` output order is unspecified. A map value is replaced as a whole,
+including in `mergePatch`; per-key merge-patch deletion is not implemented.
+
+### Variants
+
+`std::variant` serializes with an explicit index and value:
+
+```json
+{"index": 1, "value": "hello"}
+```
+
+`std::monostate` uses `null` as its value. The reader requires exactly `index` and
+`value`, checks the index, and validates the selected alternative. Schema generation
+uses `oneOf` with `const` indices. A variant value is replaced as a whole, including
+in `mergePatch`.
 
 ## Reflection and enum API
 

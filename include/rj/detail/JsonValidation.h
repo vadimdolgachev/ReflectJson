@@ -1,8 +1,9 @@
 #pragma once
 
 #include <rj/Annotations.h>
+#include <rj/JsonAdapter.h>
+#include <rj/detail/ContainerTraits.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -71,72 +72,48 @@ namespace rj::detail {
         std::string_view error{};
     };
 
-    consteval std::meta::info unwrapOptional(std::meta::info type) {
-        type = std::meta::dealias(std::meta::remove_cvref(type));
-        while (std::meta::has_template_arguments(type)
-               && std::meta::template_of(type) == ^^std::optional) {
-            type = std::meta::dealias(std::meta::remove_cvref(std::meta::template_arguments_of(type)[0]));
-        }
-        return type;
-    }
-
-    consteval bool isNumberType(const std::meta::info type) {
-        return std::meta::is_arithmetic_type(type)
-               && !std::meta::is_same_type(type, ^^bool);
-    }
-
-    consteval bool isStringType(const std::meta::info type) {
-        const auto normalized = std::meta::dealias(type);
-        return std::meta::is_same_type(normalized, std::meta::dealias(^^std::string))
-               || std::meta::is_same_type(normalized, std::meta::dealias(^^std::string_view));
-    }
-
-    consteval bool isArrayType(const std::meta::info type) {
-        if (std::meta::is_bounded_array_type(type)) {
-            return true;
-        }
-        if (!std::meta::has_template_arguments(type)) {
-            return false;
-        }
-        const auto meta = std::meta::template_of(type);
-        return meta == ^^std::array || meta == ^^std::vector;
-    }
-
     struct ValueTypeInfo final {
         bool isNumber = false;
         bool isString = false;
         std::size_t depth = 0;
     };
 
-    consteval ValueTypeInfo analyzeValueType(std::meta::info type) {
-        type = std::meta::dealias(std::meta::remove_cvref(type));
-        std::size_t depth = 0;
-        while (true) {
-            if (std::meta::has_template_arguments(type)
-                && std::meta::template_of(type) == ^^std::optional) {
-                type = std::meta::dealias(std::meta::remove_cvref(std::meta::template_arguments_of(type)[0]));
-                continue;
-            }
-            if (std::meta::is_bounded_array_type(type)) {
-                ++depth;
-                type = std::meta::dealias(std::meta::remove_cvref(std::meta::remove_extent(type)));
-                continue;
-            }
-            if (std::meta::has_template_arguments(type)) {
-                if (const auto meta = std::meta::template_of(type);
-                    meta == ^^std::array || meta == ^^std::vector) {
-                    ++depth;
-                    type = std::meta::dealias(std::meta::remove_cvref(std::meta::template_arguments_of(type)[0]));
-                    continue;
-                }
-            }
-            break;
+    template<typename T, std::size_t Depth = 0>
+    consteval ValueTypeInfo analyzeWireValueType() {
+        using Value = std::remove_cvref_t<T>;
+        static_assert(Depth < 32, "JsonAdapter cycle detected");
+        if constexpr (is_json_adapted<Value>) {
+            return analyzeWireValueType<typename JsonAdapter<Value>::Value, Depth + 1>();
+        } else if constexpr (is_json_optional<Value>) {
+            return analyzeWireValueType<typename Value::value_type, Depth>();
+        } else if constexpr (std::is_array_v<Value>) {
+            auto result = analyzeWireValueType<std::remove_extent_t<Value>, Depth>();
+            ++result.depth;
+            return result;
+        } else if constexpr (is_json_array<Value>) {
+            auto result = analyzeWireValueType<typename Value::value_type, Depth>();
+            ++result.depth;
+            return result;
+        } else {
+            return {
+                .isNumber = std::is_arithmetic_v<Value> && !std::is_same_v<Value, bool>,
+                .isString = std::is_same_v<Value, std::string> || std::is_same_v<Value, std::string_view>,
+                .depth = 0
+            };
         }
-        return {
-            .isNumber = isNumberType(type),
-            .isString = isStringType(type),
-            .depth = depth
-        };
+    }
+
+    template<typename T, std::size_t Depth = 0>
+    consteval bool isOuterArrayAfterAdapter() {
+        using Value = std::remove_cvref_t<T>;
+        static_assert(Depth < 32, "JsonAdapter cycle detected");
+        if constexpr (is_json_adapted<Value>) {
+            return isOuterArrayAfterAdapter<typename JsonAdapter<Value>::Value, Depth + 1>();
+        } else if constexpr (is_json_optional<Value>) {
+            return isOuterArrayAfterAdapter<typename Value::value_type, Depth>();
+        } else {
+            return is_json_array<Value>;
+        }
     }
 
     template<typename Annotation>
@@ -681,9 +658,8 @@ namespace rj::detail {
         return validator.validate();
     }
 
-    consteval JsonConstraints jsonConstraintsOf(const std::meta::info field) {
+    consteval JsonConstraints readJsonConstraints(const std::meta::info field) {
         JsonConstraints result{};
-        const auto type = unwrapOptional(std::meta::type_of(field));
         const bool hasMinimum = hasAnnotation<minimum>(field);
         const bool hasMaximum = hasAnnotation<maximum>(field);
         const bool hasMinLength = hasAnnotation<minLength>(field);
@@ -703,14 +679,7 @@ namespace rj::detail {
             return result;
         }
 
-        const auto [isNumber, isString, depth] =
-                analyzeValueType(std::meta::type_of(field));
-
         if (hasMinimum) {
-            if (!isNumber) {
-                result.error = "ReflectJson: minimum requires a numeric field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<minimum>(field,
                                             result.error,
@@ -721,10 +690,6 @@ namespace rj::detail {
             result.minimum = annotation->value;
         }
         if (hasMaximum) {
-            if (!isNumber) {
-                result.error = "ReflectJson: maximum requires a numeric field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<maximum>(field,
                                             result.error,
@@ -735,10 +700,6 @@ namespace rj::detail {
             result.maximum = annotation->value;
         }
         if (hasMinLength) {
-            if (!isString) {
-                result.error = "ReflectJson: minLength requires a string field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<minLength>(field,
                                               result.error,
@@ -749,10 +710,6 @@ namespace rj::detail {
             result.minLength = annotation->value;
         }
         if (hasMaxLength) {
-            if (!isString) {
-                result.error = "ReflectJson: maxLength requires a string field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<maxLength>(field,
                                               result.error,
@@ -763,10 +720,6 @@ namespace rj::detail {
             result.maxLength = annotation->value;
         }
         if (hasPattern) {
-            if (!isString) {
-                result.error = "ReflectJson: pattern requires a string field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<pattern>(field,
                                             result.error,
@@ -782,10 +735,6 @@ namespace rj::detail {
             result.pattern = text;
         }
         if (hasMinItems) {
-            if (!isArrayType(type)) {
-                result.error = "ReflectJson: minItems requires an array field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<minItems>(field,
                                              result.error,
@@ -796,10 +745,6 @@ namespace rj::detail {
             result.minItems = annotation->value;
         }
         if (hasMaxItems) {
-            if (!isArrayType(type)) {
-                result.error = "ReflectJson: maxItems requires an array field";
-                return result;
-            }
             const auto annotation =
                     readAnnotation<maxItems>(field,
                                              result.error,
@@ -810,16 +755,55 @@ namespace rj::detail {
             result.maxItems = annotation->value;
         }
 
-        if (hasMinimum || hasMaximum || hasMinLength || hasMaxLength || hasPattern) {
-            result.valueDepth = depth;
-        }
-
         if (result.minimum && result.maximum && compareNumber(*result.minimum, *result.maximum) > 0) {
             result.error = "ReflectJson: minimum must not exceed maximum";
         } else if (result.minLength && result.maxLength && *result.minLength > *result.maxLength) {
             result.error = "ReflectJson: minLength must not exceed maxLength";
         } else if (result.minItems && result.maxItems && *result.minItems > *result.maxItems) {
             result.error = "ReflectJson: minItems must not exceed maxItems";
+        }
+        return result;
+    }
+
+    template<typename Field>
+    consteval JsonConstraints jsonConstraintsOf(const std::meta::info field) {
+        auto result = readJsonConstraints(field);
+        if (!result.error.empty()) {
+            return result;
+        }
+
+        const bool hasValue = result.minimum
+                              || result.maximum
+                              || result.minLength
+                              || result.maxLength
+                              || result.pattern;
+        if (!hasValue && !result.minItems && !result.maxItems) {
+            return result;
+        }
+
+        const auto valueType = analyzeWireValueType<Field>();
+        if ((result.minimum || result.maximum) && !valueType.isNumber) {
+            result.error = result.minimum
+                               ? "ReflectJson: minimum requires a numeric field"
+                               : "ReflectJson: maximum requires a numeric field";
+            return result;
+        }
+        if ((result.minLength || result.maxLength || result.pattern) && !valueType.isString) {
+            result.error = result.minLength
+                               ? "ReflectJson: minLength requires a string field"
+                               : result.maxLength
+                                     ? "ReflectJson: maxLength requires a string field"
+                                     : "ReflectJson: pattern requires a string field";
+            return result;
+        }
+        if ((result.minItems || result.maxItems) && !isOuterArrayAfterAdapter<Field>()) {
+            result.error = result.minItems
+                               ? "ReflectJson: minItems requires an array field"
+                               : "ReflectJson: maxItems requires an array field";
+            return result;
+        }
+        if (hasValue) {
+            result.valueDepth = valueType.depth;
         }
         return result;
     }

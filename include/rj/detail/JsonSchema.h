@@ -17,7 +17,7 @@ namespace rj::detail {
             if (names.size() > 1) {
                 return {.error = "ReflectJson: multiple rename annotations are not allowed"};
             }
-            if (const auto constraints = jsonConstraintsOf(field);
+            if (const auto constraints = readJsonConstraints(field);
                 !constraints.error.empty()) {
                 return {.error = constraints.error};
             }

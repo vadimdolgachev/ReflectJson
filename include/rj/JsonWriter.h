@@ -1,6 +1,8 @@
 #pragma once
 
+#include <rj/JsonAdapter.h>
 #include <rj/MetaClass.h>
+#include <rj/detail/JsonMap.h>
 #include <rj/detail/JsonSchema.h>
 #include <rj/detail/ContainerTraits.h>
 
@@ -144,7 +146,32 @@ namespace rj {
         void writeValue(const T &value) {
             using ValueT = std::remove_cvref_t<T>;
 
-            if constexpr (std::is_same_v<ValueT, std::nullptr_t>) {
+            if constexpr (detail::is_json_adapted<ValueT>) {
+                writeValue(JsonAdapter<ValueT>::toJson(value));
+            } else if constexpr (std::is_same_v<ValueT, std::monostate>) {
+                writeRaw("null");
+            } else if constexpr (is_json_variant<ValueT>) {
+                if (value.valueless_by_exception()) {
+                    throw std::domain_error("JsonWriter: empty variant");
+                }
+                openContainer(ContainerKind::Object);
+                write("index", static_cast<std::size_t>(value.index()));
+                std::visit(
+                    [this](const auto &alternative) {
+                        write("value", alternative);
+                    },
+                    value
+                );
+                endObject();
+            } else if constexpr (is_json_map<ValueT> || is_json_unordered_map<ValueT>) {
+                using Key = ValueT::key_type;
+                static_assert(detail::is_json_map_key<Key>, "JsonWriter: unsupported map key type");
+                openContainer(ContainerKind::Object);
+                for (const auto &[key, mapped]: value) {
+                    write(detail::mapKeyToString(key), mapped);
+                }
+                endObject();
+            } else if constexpr (std::is_same_v<ValueT, std::nullptr_t>) {
                 writeRaw("null");
             } else if constexpr (std::is_same_v<ValueT, bool>) {
                 writeRaw(value ? "true" : "false");
@@ -170,8 +197,14 @@ namespace rj {
                 }
                 endArray();
             } else if constexpr (std::is_class_v<ValueT>) {
+                using Meta = detail::JsonMetaClass<ValueT>;
+                template for (constexpr auto field: Meta::fields) {
+                    using Field = [:std::meta::type_of(field.reflection):];
+                    constexpr auto constraints = detail::jsonConstraintsOf<Field>(field.reflection);
+                    static_assert(constraints.error.empty(), constraints.error);
+                }
                 openContainer(ContainerKind::Object);
-                detail::JsonMetaClass<ValueT>::forEach(
+                Meta::forEach(
                     value,
                     [this](const meta::MetaProperty &property, const auto &fieldValue) {
                         write(property.name, fieldValue);
